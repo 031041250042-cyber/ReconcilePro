@@ -2,7 +2,7 @@
 
 Giao diện chỉ gọi các hàm trong thuat_toan.py; không thay đổi quy tắc
 đối soát hay kết quả nghiệp vụ của Notebook đã kiểm thử.
-Phiên bản này hỗ trợ hai CSV đầu vào và benchmark tham chiếu đã chốt.
+Benchmark Exact Matching được đo trực tiếp trên dữ liệu của mỗi lần đối soát.
 """
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,8 +11,9 @@ import csv
 import hashlib
 import io
 import html
-import re
 from pprint import pformat
+from statistics import mean, median
+import timeit
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -300,25 +301,48 @@ def upload_key(upload):
     return upload.name, hashlib.sha256(upload.getvalue()).hexdigest()
 
 
-def reference_benchmark():
-    """Đọc trực tiếp file tham chiếu đi cùng app, không đo lại và không gán số làm tròn."""
-    path = Path(__file__).resolve().parent / "benchmark_reference.csv"
-    table = pd.read_csv(path, encoding="utf-8-sig")
-    required = ["Quy mô gốc", "Bank hợp lệ", "Doanh nghiệp hợp lệ",
-                "Nested Loop (ms), trung vị", "Dictionary + Set (ms), trung vị",
-                "Nested Loop (ms), trung bình", "Dictionary + Set (ms), trung bình",
-                "Nhanh hơn (lần)", "Kết quả tương đương"]
-    if list(table.columns) != required or list(table["Quy mô gốc"]) != list(SIZES):
-        raise ValueError("Benchmark tham chiếu không đúng cấu trúc hoặc quy mô.")
-    times = table[required[3:7]]
-    if times.isna().any().any() or not (times > 0).all().all():
-        raise ValueError("Thời gian đo tham chiếu phải là số dương.")
-    ratio = table["Nested Loop (ms), trung bình"] / table["Dictionary + Set (ms), trung bình"]
-    if not ((ratio - table["Nhanh hơn (lần)"]).abs() < 1e-8).all():
-        raise ValueError("Tỷ số nhanh hơn không tương ứng với số đo.")
-    if not (table["Kết quả tương đương"] == True).all():
-        raise ValueError("Benchmark chưa xác nhận kết quả tương đương.")
-    return table
+def benchmark_exact_matching(bank_valid, enterprise_valid, exact_result):
+    """Đo Nested Loop và Dictionary + Set trên cùng dữ liệu hợp lệ trong 5 lượt.
+
+    Thời gian chỉ bao gồm thuật toán Exact Matching; không tính đọc CSV,
+    tiền xử lý hoặc các bước Tolerance/Smart Matching của pipeline.
+    """
+    nested_result = tt.exact_nested_loop(bank_valid, enterprise_valid)
+    if tt.canonical_result(nested_result) != tt.canonical_result(exact_result):
+        raise ValueError(
+            "Nested Loop và Dictionary + Set cho kết quả khác nhau; "
+            "không thể công bố benchmark."
+        )
+
+    nested_seconds = timeit.repeat(
+        lambda: tt.exact_nested_loop(bank_valid, enterprise_valid),
+        repeat=5,
+        number=1,
+    )
+    dict_set_seconds = timeit.repeat(
+        lambda: tt.exact_matching(bank_valid, enterprise_valid),
+        repeat=5,
+        number=1,
+    )
+
+    nested_ms = [value * 1000 for value in nested_seconds]
+    dict_set_ms = [value * 1000 for value in dict_set_seconds]
+    nested_mean = mean(nested_ms)
+    dict_set_mean = mean(dict_set_ms)
+
+    return {
+        "bank_valid_count": len(bank_valid),
+        "enterprise_valid_count": len(enterprise_valid),
+        "nested_times_ms": nested_ms,
+        "dict_set_times_ms": dict_set_ms,
+        "nested_mean_ms": nested_mean,
+        "dict_set_mean_ms": dict_set_mean,
+        "nested_median_ms": median(nested_ms),
+        "dict_set_median_ms": median(dict_set_ms),
+        "speedup": nested_mean / dict_set_mean if dict_set_mean else None,
+        "equivalent": True,
+        "repeats": 5,
+    }
 
 
 # 3. Điều khiển: hai nguồn dữ liệu, một pipeline nghiệp vụ.
@@ -357,7 +381,7 @@ else:
 if st.sidebar.button("Chạy đối soát", type="primary", width="stretch", key="run_btn",
                      disabled=request_key is None):
     try:
-        with st.spinner("Đang đối soát hai nguồn dữ liệu..."):
+        with st.spinner("Đang đối soát và đo benchmark 5 lượt trên dữ liệu hiện tại..."):
             if mode == DEMO_MODE:
                 bank, enterprise, _ = tt.generate_data(size, seed=42)
                 label = f"{fmt(size)} giao dịch gốc · Mô phỏng"
@@ -371,11 +395,19 @@ if st.sidebar.button("Chạy đối soát", type="primary", width="stretch", key
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
                 export_name = f"bao_cao_nhap_csv_{stamp}.csv"
             pipeline = tt.run_pipeline_from_rows(bank, enterprise)
-            # Chỉ thay kết quả sau khi toàn bộ pipeline thành công.
+            # Benchmark trực tiếp trên hai danh sách hợp lệ sau tiền xử lý.
+            # Kiểm tra tương đương trước, sau đó đo mỗi thuật toán 5 lượt.
+            benchmark = benchmark_exact_matching(
+                pipeline["bank"]["valid"],
+                pipeline["enterprise"]["valid"],
+                pipeline["exact"],
+            )
+            # Chỉ thay kết quả sau khi pipeline và benchmark đều thành công.
             # Không ghi file đầu vào, không lưu kết quả vào thư mục dùng chung.
             st.session_state["run"] = {"request": request_key, "label": label,
                                        "mode": mode, "filenames": filenames,
-                                       "export_name": export_name, "pipeline": pipeline}
+                                       "export_name": export_name, "pipeline": pipeline,
+                                       "benchmark": benchmark}
         st.sidebar.success("Đối soát hoàn tất")
     except Exception as exc:
         st.error(f"Không thể đối soát: {exc}")
@@ -391,7 +423,7 @@ descriptions = {
     "Kết quả đối soát": "Lọc và kiểm tra toàn bộ dòng báo cáo.",
     "Top-K sai lệch": "Ưu tiên các cặp có sai lệch định lượng lớn nhất.",
     "Tra cứu": "Tìm chính xác mã giao dịch từ một trong hai nguồn.",
-    "CTDL & Giải thuật": "Minh họa các cấu trúc dữ liệu và thực nghiệm hiệu năng.",
+    "CTDL & Giải thuật": "Minh họa cấu trúc dữ liệu và benchmark đo trực tiếp ở lần đối soát hiện tại.",
     "Xuất báo cáo": "Tải kết quả đối soát theo định dạng CSV chuẩn.",
 }
 run = st.session_state.get("run")
@@ -600,12 +632,9 @@ elif page == "CTDL & Giải thuật":
         if ei:
             sample = next(iter(ei.values()))
             st.code(repr((sample["account_id"], sample["status"])), language="python")
-        st.write("Tuple được dùng thực tế làm khóa nhóm khi Smart Matching lập chỉ mục ứng viên: "
-                 "(account_id, status) ở chế độ cơ bản; cấu hình mở rộng có thể dùng khóa một thành phần "
-                 "hoặc nhóm chung tùy phương án.")
+        st.write("Ví dụ khóa nhóm (tài khoản, trạng thái) khi đối soát thông minh ở chế độ cơ bản.")
         st.markdown("**Min-Heap và Merge Sort**")
-        st.write("Cả hai đều được gọi trong pipeline lõi: Merge Sort sắp xếp toàn bộ danh sách sai lệch; "
-                 "Min-Heap chọn tối đa K giao dịch có sai lệch lớn nhất.")
+        st.write("Heap giữ K ứng viên lớn nhất; Merge Sort sắp xếp toàn bộ ứng viên sai lệch giảm dần.")
         st.code("Chưa đủ K → thêm vào Heap\nĐủ K → so với gốc nhỏ nhất\nƯu tiên cao hơn → thay gốc\nSắp xếp K kết quả giảm dần", language=None, wrap_lines=True)
         st.caption("Heap: O(r log K + K log K), bộ nhớ phụ O(K), K ≥ 2; K = 1 duyệt O(r). "
                    "Merge Sort: O(r log r), bộ nhớ phụ O(r). r là số ứng viên.")
@@ -619,73 +648,75 @@ elif page == "CTDL & Giải thuật":
     with st.expander("Giải thích vòng lặp lồng nhau"):
         st.code("for b in bank_valid:\n    for e in enterprise_valid:\n        if b['transaction_id'] == e['transaction_id']:\n            # So sánh các trường còn lại\n            break", language="python", wrap_lines=True)
         st.caption("Ví dụ minh họa cách tìm mã chung; hàm đối chứng đầy đủ là exact_nested_loop trong lõi.")
-    st.info("Benchmark tham chiếu của nhóm — chốt 23/12/2026. "
-            "Đây là số liệu trên ba bộ mô phỏng seed = 42, không phải phép đo cho CSV vừa tải.")
-    try:
-        reference = reference_benchmark()
-    except (OSError, ValueError, KeyError) as exc:
-        st.error(f"Không đọc được benchmark tham chiếu: {exc}. Kiểm tra benchmark_reference.csv.")
-    else:
-        # Các cột chính trình bày trung bình 5 lượt, tỷ số dùng độ chính xác gốc.
-        bench = reference[["Quy mô gốc", "Nested Loop (ms), trung bình",
-                           "Dictionary + Set (ms), trung bình", "Nhanh hơn (lần)"]].rename(columns={
-            "Quy mô gốc": "Quy mô", "Nested Loop (ms), trung bình": "Nested Loop (ms)",
-            "Dictionary + Set (ms), trung bình": "Dictionary + Set (ms)"})
-        st.dataframe(bench, hide_index=True, width="stretch", row_height=36,
-                     column_config={
-                         "Quy mô": st.column_config.NumberColumn(format="localized", width="small"),
-                         "Nested Loop (ms)": st.column_config.NumberColumn(format="%.3f", width="medium"),
-                         "Dictionary + Set (ms)": st.column_config.NumberColumn(format="%.3f", width="medium"),
-                         "Nhanh hơn (lần)": st.column_config.NumberColumn(format="%.3f", width="medium"),
-                     })
-        fig = go.Figure()
-        labels = [fmt(n) for n in bench["Quy mô"]]
-        for name, color in [("Nested Loop (ms)", RED), ("Dictionary + Set (ms)", BLUE)]:
-            fig.add_trace(go.Scatter(x=labels, y=bench[name], name=name, mode="lines+markers",
-                                     line=dict(color=color, width=3), marker=dict(size=9),
-                                     hovertemplate="%{x}: %{y:.3f} ms<extra>" + name + "</extra>"))
-        # Đặt nhãn trục ngoài plot: phần bên trái chỉ dành cho số, bên dưới chỉ dành cho tick.
-        st.markdown("**Thời gian trung bình (ms) — thang logarit**")
-        fig.update_yaxes(type="log", gridcolor="#E6ECF3",
-                         tickmode="array", tickvals=[0.1, 1, 10, 100, 1000, 10000],
-                         ticktext=["0,1", "1", "10", "100", "1.000", "10.000"],
-                         range=[-1.15, 4.14])
-        fig.update_xaxes(type="category", categoryorder="array", categoryarray=labels,
-                         tickmode="array", tickvals=labels, ticktext=labels)
-        fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.04,
-                                      xanchor="left", x=0, font=dict(size=13)))
-        draw(fig, 385, "benchmark", margins=dict(l=90, r=40, t=75, b=55), legend=True)
-        st.caption("Trục ngang: Quy mô giao dịch gốc (100, 1.000 và 10.000).")
-        with st.expander("Xem toàn bộ 9 cột benchmark"):
-            # Làm tròn chỉ ở khâu trình bày, CSV gốc giữ nguyên độ chính xác.
-            st.dataframe(reference.round(3), hide_index=True, width="stretch")
-            st.download_button("Tải benchmark tham chiếu",
-                               (Path(__file__).resolve().parent / "benchmark_reference.csv").read_bytes(),
-                               "benchmark_reference.csv", "text/csv", key="download_reference",
-                               on_click="ignore")
-        st.caption("Trung bình và trung vị từ 5 lượt đo; hai thuật toán có kết quả tương đương. "
-                   "Không đo trên máy chủ web. n, m là số giao dịch hợp lệ; "
-                   "Big-O chỉ áp dụng cho Exact Matching, không phải toàn bộ pipeline.")
+    st.markdown("### Benchmark trực tiếp của lần đối soát hiện tại")
+    bench = run["benchmark"]
+    st.success("Hai phương pháp cho kết quả tương đương 100%. Số liệu dưới đây được đo trực tiếp trên máy chủ Streamlit cho lần chạy hiện tại.")
+    st.caption(
+        f"Dữ liệu đo: {fmt(bench['bank_valid_count'])} giao dịch ngân hàng hợp lệ / "
+        f"{fmt(bench['enterprise_valid_count'])} giao dịch doanh nghiệp hợp lệ · "
+        f"{bench['repeats']} lượt đo mỗi phương pháp."
+    )
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Nested Loop · trung bình", f"{bench['nested_mean_ms']:,.3f} ms")
+    m2.metric("Dictionary + Set · trung bình", f"{bench['dict_set_mean_ms']:,.3f} ms")
+    m3.metric("Dictionary + Set nhanh hơn", f"{bench['speedup']:,.2f} lần")
+
+    median_col1, median_col2 = st.columns(2)
+    median_col1.metric("Nested Loop · trung vị", f"{bench['nested_median_ms']:,.3f} ms")
+    median_col2.metric("Dictionary + Set · trung vị", f"{bench['dict_set_median_ms']:,.3f} ms")
+
+    timing_table = pd.DataFrame({
+        "Lượt đo": list(range(1, bench["repeats"] + 1)),
+        "Nested Loop (ms)": bench["nested_times_ms"],
+        "Dictionary + Set (ms)": bench["dict_set_times_ms"],
+    })
+    st.markdown("**Thời gian của từng lượt đo**")
+    st.dataframe(
+        timing_table,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Lượt đo": st.column_config.NumberColumn(format="%d", width="small"),
+            "Nested Loop (ms)": st.column_config.NumberColumn(format="%.3f", width="medium"),
+            "Dictionary + Set (ms)": st.column_config.NumberColumn(format="%.3f", width="medium"),
+        },
+    )
+
+    chart = pd.DataFrame({
+        "Phương pháp": ["Nested Loop", "Dictionary + Set"],
+        "Thời gian trung bình (ms)": [bench["nested_mean_ms"], bench["dict_set_mean_ms"]],
+    })
+    fig = go.Figure(go.Bar(
+        x=chart["Phương pháp"],
+        y=chart["Thời gian trung bình (ms)"],
+        marker_color=[RED, BLUE],
+        text=[f"{value:,.3f} ms" for value in chart["Thời gian trung bình (ms)" ]],
+        textposition="outside",
+        hovertemplate="%{x}: %{y:.3f} ms<extra></extra>",
+    ))
+    fig.update_yaxes(type="log", gridcolor="#E6ECF3", title="Thời gian (ms)")
+    fig.update_xaxes(title=None)
+    st.markdown("**So sánh thời gian trung bình — thang logarit**")
+    draw(fig, 370, "live_benchmark", margins=dict(l=80, r=45, t=45, b=55))
+
+    st.caption(
+        "Quy trình đo: xác nhận tương đương bằng canonical_result() trước khi đo; "
+        "timeit.repeat chạy 5 lượt, mỗi lượt gọi một lần. Thời gian chỉ tính Exact Matching "
+        "trên dữ liệu hợp lệ đã tiền xử lý; không tính đọc CSV, tiền xử lý hoặc các cấp đối soát nâng cao. "
+        "Tỷ lệ nhanh hơn = thời gian trung bình Nested Loop / thời gian trung bình Dictionary + Set. "
+        "Kết quả được lưu cùng lần đối soát và không tự đo lại khi chuyển trang."
+    )
 
 
 # 9. Xuất đúng báo cáo của lần chạy hiện tại (không xuất bản dữ liệu đã định dạng).
 elif page == "Xuất báo cáo":
-    default_name = Path(run["export_name"]).stem
-    custom_name = st.text_input(
-        "Tên file báo cáo",
-        value=default_name,
-        help="Nhập tên file muốn tải xuống, không cần thêm đuôi .csv.",
-        key=f"report_name_{run['request']}",
-    )
-    # Thay ký tự không hợp lệ bằng dấu gạch dưới; luôn giữ đuôi .csv.
-    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", custom_name).strip(" .")
-    filename = f"{safe_name or default_name}.csv"
-
+    filename = run["export_name"]
     # Mỗi phiên dùng thư mục tạm riêng, không ghi đè khi nhiều người truy cập.
     with TemporaryDirectory() as tmp:
         path = tt.export_csv(rows, Path(tmp) / filename)
         content = Path(path).read_bytes()
-    st.write(f"**Tên file xuất: {filename}**")
+    st.write(f"**{filename}**")
     cols = st.columns(3)
     cols[0].metric("Dòng báo cáo", fmt(len(rows)))
     cols[1].metric("Số cột chuẩn", len(tt.RESULT_FIELDS))
@@ -694,7 +725,7 @@ elif page == "Xuất báo cáo":
                        type="primary", key="download_csv", disabled=not is_current,
                        on_click="ignore")
     st.caption("Giữ nguyên 12 tên trường và giá trị gốc, mã hóa UTF-8-SIG. "
-               "Đổi tên chỉ tác động đến tên tệp tải xuống, không thay đổi dữ liệu.")
+               "Tải toàn bộ kết quả, không phụ thuộc bộ lọc ở trang khác.")
     st.subheader("Xem trước 10 dòng")
     result_table(rows[:10], "export")
 
