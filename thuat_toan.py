@@ -1,4 +1,4 @@
-"""thuat_toan.py — TẦNG GIẢI THUẬT (mẫu chuẩn Project cuối kỳ CTDL&GT – HUB).
+"""thuat_toan.py — TẦNG GIẢI THUẬT.
 
 Quy tắc: mọi cấu trúc dữ liệu và giải thuật nằm ở file này; app.py (Streamlit) chỉ
 gọi hàm và hiển thị kết quả. Notebook Colab import lại đúng file này để báo cáo,
