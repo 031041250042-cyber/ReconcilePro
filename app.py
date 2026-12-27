@@ -683,22 +683,39 @@ elif page == "CTDL & Giải thuật":
         },
     )
 
-    chart = pd.DataFrame({
-        "Phương pháp": ["Nested Loop", "Dictionary + Set"],
-        "Thời gian trung bình (ms)": [bench["nested_mean_ms"], bench["dict_set_mean_ms"]],
-    })
-    fig = go.Figure(go.Bar(
-        x=chart["Phương pháp"],
-        y=chart["Thời gian trung bình (ms)"],
-        marker_color=[RED, BLUE],
-        text=[f"{value:,.3f} ms" for value in chart["Thời gian trung bình (ms)" ]],
-        textposition="outside",
-        hovertemplate="%{x}: %{y:.3f} ms<extra></extra>",
+    # Biểu đồ đường thể hiện đủ 5 lượt đo của từng phương pháp.
+    measurement_rounds = list(range(1, bench["repeats"] + 1))
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=measurement_rounds,
+        y=bench["nested_times_ms"],
+        mode="lines+markers",
+        name="Nested Loop",
+        line=dict(color=RED, width=3),
+        marker=dict(size=9),
+        hovertemplate="Nested Loop · Lượt %{x}: %{y:.3f} ms<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=measurement_rounds,
+        y=bench["dict_set_times_ms"],
+        mode="lines+markers",
+        name="Dictionary + Set",
+        line=dict(color=BLUE, width=3),
+        marker=dict(size=9),
+        hovertemplate="Dictionary + Set · Lượt %{x}: %{y:.3f} ms<extra></extra>",
     ))
     fig.update_yaxes(type="log", gridcolor="#E6ECF3", title="Thời gian (ms)")
-    fig.update_xaxes(title=None)
-    st.markdown("**So sánh thời gian trung bình — thang logarit**")
-    draw(fig, 370, "live_benchmark", margins=dict(l=80, r=45, t=45, b=55))
+    fig.update_xaxes(
+        title="Lượt đo",
+        tickmode="array",
+        tickvals=measurement_rounds,
+        ticktext=[f"Lượt {i}" for i in measurement_rounds],
+        showgrid=True,
+        gridcolor="#E6ECF3",
+    )
+    st.markdown("**So sánh thời gian qua 5 lượt đo — thang logarit**")
+    draw(fig, 370, "live_benchmark", margins=dict(l=80, r=45, t=45, b=55),
+         legend=True)
 
     st.caption(
         "Quy trình đo: xác nhận tương đương bằng canonical_result() trước khi đo; "
@@ -716,12 +733,33 @@ elif page == "Xuất báo cáo":
     with TemporaryDirectory() as tmp:
         path = tt.export_csv(rows, Path(tmp) / filename)
         content = Path(path).read_bytes()
-    st.write(f"**{filename}**")
+
+    # Cho phép đặt tên file tải xuống; không thay đổi nội dung báo cáo CSV.
+    default_report_name = Path(filename).stem
+    report_name = st.text_input(
+        "Đặt tên file báo cáo",
+        value=default_report_name,
+        key="report_filename",
+        help="Nhập tên file muốn tải xuống; phần mở rộng .csv sẽ được tự động thêm.",
+    )
+    safe_name = "".join(
+        char for char in report_name.strip()
+        if char.isalnum() or char in ("-", "_", " ", ".")
+    ).strip(" .")
+    if not safe_name:
+        safe_name = "bao_cao_doi_soat"
+    if safe_name.lower().endswith(".csv"):
+        safe_name = safe_name[:-4].rstrip(" .")
+    if not safe_name:
+        safe_name = "bao_cao_doi_soat"
+    download_filename = safe_name + ".csv"
+
+    st.write(f"**Tên file xuất:** {download_filename}")
     cols = st.columns(3)
     cols[0].metric("Dòng báo cáo", fmt(len(rows)))
     cols[1].metric("Số cột chuẩn", len(tt.RESULT_FIELDS))
     cols[2].metric("Dung lượng", f"{len(content) / 1024:.1f}".replace(".", ",") + " KB")
-    st.download_button("Tải báo cáo CSV", content, filename, "text/csv",
+    st.download_button("Tải báo cáo CSV", content, download_filename, "text/csv",
                        type="primary", key="download_csv", disabled=not is_current,
                        on_click="ignore")
     st.caption("Giữ nguyên 12 tên trường và giá trị gốc, mã hóa UTF-8-SIG. "
